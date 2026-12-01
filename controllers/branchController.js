@@ -23,8 +23,22 @@ export const createBranch = async (req, res) => {
     const { name, fromBranchId } = req.body;
     const { projectId } = req.params;
 
+    if (!name || !name.trim()) {
+      return res.status(400).json({ message: "Branch name is required" });
+    }
+
+    const { error: accessError } = await checkProjectAccess(projectId, req.user.id);
+    if (accessError) return res.status(403).json({ message: accessError });
+
+    if (fromBranchId) {
+      const sourceBranch = await Branch.findById(fromBranchId);
+      if (!sourceBranch || sourceBranch.project.toString() !== projectId) {
+        return res.status(400).json({ message: "Source branch does not belong to this project" });
+      }
+    }
+
     const branch = await Branch.create({
-      name,
+      name: name.trim(),
       project: projectId,
       owner: req.user.id,
       isMain: false,

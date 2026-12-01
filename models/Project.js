@@ -7,6 +7,12 @@ const projectSchema = new mongoose.Schema(
       required: true,
       trim: true,
     },
+    type: {
+      type: String,
+      enum: ["image", "video", "music", "text-to-audio", "detect-error"],
+      default: "image",
+      index: true,
+    },
 
     owner: {
       type: mongoose.Schema.Types.ObjectId,

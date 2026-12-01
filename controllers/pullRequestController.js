@@ -61,12 +61,21 @@ export const createPullRequest = async (req, res) => {
 };
 export const getPullRequests = async (req, res) => {
   try {
+    const { error } = await checkProjectAccess(
+      req.params.projectId,
+      req.user.id
+    );
+    if (error) {
+      return res.status(403).json({ message: error });
+    }
+
     const prs = await PullRequest.find({
       project: req.params.projectId,
       status: { $in: ["open", "accepted"] },
     })
       .populate("createdBy", "username email")
       .populate("fromBranch", "name")
+      .populate("toBranch", "name")
       .sort({ createdAt: -1 });
 
     res.status(200).json(prs);

@@ -1,9 +1,7 @@
 import fs from "fs";
 import { GoogleGenerativeAI } from "@google/generative-ai";
-import Branch from "../models/Branch.js";
-import Commit from "../models/Commit.js";
 import cloudinary from "../config/cloudinary.js";
-import { checkProjectAccess } from "../helper/projectHelper.js";
+import { createGeneratedProject } from "../helper/createGeneratedProject.js";
 
 const uploadToCloudinary = async (filePath) => {
   const result = await cloudinary.uploader.upload(filePath, {
@@ -14,27 +12,12 @@ const uploadToCloudinary = async (filePath) => {
 
 export const generateImage = async (req, res) => {
   try {
-    const {
-      projectId,
-      branchId,
-      prompt,
-      aspectRatio,
-      modelName,
-      style,
-      lastKnownVersion,
-    } = req.body;
+    const { prompt, aspectRatio, modelName, style } = req.body;
 
     if (!prompt) {
       return res.status(400).json({
         message: "Prompt is required",
       });
-    }
-
-    let state = {};
-    try {
-      state = req.body.state ? JSON.parse(req.body.state) : {};
-    } catch {
-      state = {};
     }
 
     if (!process.env.GEMINI_API_KEY) {
@@ -267,64 +250,6 @@ Using the attached BASE IMAGE as the visual foundation, generate an updated vers
     const imageUrl = await uploadToCloudinary(tempPath);
     fs.unlinkSync(tempPath);
 
-    let commit = null;
-
-    if (projectId && branchId && req.user?.id) {
-      const branch = await Branch.findById(branchId);
-
-      if (!branch) {
-        return res.status(404).json({
-          message: "Branch not found",
-        });
-      }
-
-      const { error } = await checkProjectAccess(
-        projectId,
-        req.user.id
-      );
-
-      if (error) {
-        return res.status(403).json({
-          message: error,
-        });
-      }
-
-      const latestCommit = await Commit.findOne({
-        branch: branchId,
-      }).sort({ version: -1 });
-
-      if (
-        latestCommit &&
-        lastKnownVersion !== undefined &&
-        latestCommit.version !== lastKnownVersion
-      ) {
-        return res.status(409).json({
-          message: "Conflict detected. Pull latest first.",
-          latestVersion: latestCommit.version,
-        });
-      }
-
-      const nextVersion = latestCommit
-        ? latestCommit.version + 1
-        : 1;
-
-      commit = await Commit.create({
-        project: projectId,
-        branch: branchId,
-        createdBy: req.user.id,
-        version: nextVersion,
-        message: "AI Generated Image",
-        state,
-        generatedImage: imageUrl,
-        prompt,
-      });
-
-      branch.version = nextVersion;
-      branch.latestCommit = commit._id;
-
-      await branch.save();
-    }
-
     let drawingUrl = null;
 
     if (drawingImage.length > 0) {
@@ -345,12 +270,57 @@ Using the attached BASE IMAGE as the visual foundation, generate an updated vers
       }
     }
 
+    const { projectId, createNewProject } = req.body;
+    let generatedProject = null;
+
+    if (projectId) {
+      try {
+        const existingProject = await Project.findById(projectId);
+        const liveBranchId = existingProject?.liveBranch || null;
+        await ProjectAsset.create({
+          project: projectId,
+          branch: liveBranchId,
+          user: req.user?.id || null,
+          type: "image",
+          subType: "generated",
+          title: prompt.slice(0, 60),
+          mediaUrl: imageUrl,
+          model: modelName || "gemini-3.1-flash-image-preview",
+          prompt,
+          metadata: { aspectRatio, style },
+        });
+      } catch (err) {
+        console.warn("Could not save asset to project:", err.message);
+      }
+    } else if (req.user?.id && createNewProject === "true") {
+      generatedProject = await createGeneratedProject({
+        userId: req.user.id,
+        type: "image",
+        prompt,
+        title: prompt.slice(0, 60),
+        mediaUrl: imageUrl,
+        model: modelName || "gemini-3.1-flash-image-preview",
+        metadata: { aspectRatio, style },
+        image: {
+          parentId: null,
+          uploadedImages: uploadedImageUrls,
+          drawingImage: drawingUrl,
+          modelName,
+          aspectRatio,
+          generatedAt: Date.now(),
+        },
+      });
+    }
+
     return res.status(201).json({
       image: imageUrl,
       text: textPart?.text || "",
       drawingImage: drawingUrl,
       uploadedImages: uploadedImageUrls,
-      commit,
+      imageId: generatedProject?.image?.id || `node-${Date.now()}`,
+      project: generatedProject?.project || null,
+      branch: generatedProject?.branch || null,
+      commit: generatedProject?.commit || null,
       aspectRatio,
       modelName,
     });

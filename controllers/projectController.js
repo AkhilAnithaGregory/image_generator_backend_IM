@@ -6,11 +6,12 @@ import PullRequest from "../models/PullRequest.js";
 
 export const createProject = async (req, res) => {
     try {
-        const { name } = req.body;
+        const { name, type } = req.body;
 
         const project = await Project.create({
             name,
             owner: req.user.id,
+            ...(type && { type }),
         });
 
         const mainBranch = await Branch.create({
