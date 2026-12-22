@@ -1,7 +1,17 @@
 import fs from "fs";
 import { GoogleGenerativeAI } from "@google/generative-ai";
 import cloudinary from "../config/cloudinary.js";
+import Project from "../models/Project.js";
+import ProjectAsset from "../models/ProjectAsset.js";
+import GenerationJob from "../models/GenerationJob.js";
 import { createGeneratedProject } from "../helper/createGeneratedProject.js";
+import {
+  parseBooleanFlag,
+  inspectVisualBuffer,
+  runDeepAnalysisLoop,
+  persistImageDeepAnalysisReport,
+} from "../services/deepAnalysisService.js";
+import { runHybridVisualInspection } from "../services/hybridInspectionService.js";
 
 const uploadToCloudinary = async (filePath) => {
   const result = await cloudinary.uploader.upload(filePath, {
@@ -10,9 +20,25 @@ const uploadToCloudinary = async (filePath) => {
   return result.secure_url;
 };
 
+const safeUnlink = (filePath) => {
+  if (filePath && fs.existsSync(filePath)) {
+    try {
+      fs.unlinkSync(filePath);
+    } catch {
+      // ignore cleanup error
+    }
+  }
+};
+
 export const generateImage = async (req, res) => {
+  const uploadedImages = req.files?.images || [];
+  const previousImage = req.files?.previousImage || [];
+  const drawingImage = req.files?.drawing || [];
+  let tempGeneratedPath = null;
+
   try {
-    const { prompt, aspectRatio, modelName, style } = req.body;
+    const { prompt, aspectRatio, modelName, style, projectId, createNewProject } = req.body;
+    const deepAnalysis = parseBooleanFlag(req.body.deepAnalysis);
 
     if (!prompt) {
       return res.status(400).json({
@@ -30,10 +56,6 @@ export const generateImage = async (req, res) => {
     const model = genAI.getGenerativeModel({
       model: modelName || "gemini-3.1-flash-image-preview",
     });
-
-    const uploadedImages = req.files?.images || [];
-    const previousImage = req.files?.previousImage || [];
-    const drawingImage = req.files?.drawing || [];
 
     const hasDrawing = drawingImage.length > 0 && fs.existsSync(drawingImage[0].path);
     const hasBase = previousImage.length > 0 && fs.existsSync(previousImage[0].path);
@@ -239,45 +261,151 @@ Using the attached BASE IMAGE as the visual foundation, generate an updated vers
       });
     }
 
-    const buffer = Buffer.from(
-      imagePart.inlineData.data,
-      "base64"
-    );
+    const initialBuffer = Buffer.from(imagePart.inlineData.data, "base64");
+    const initialMimeType = imagePart.inlineData.mimeType || "image/png";
+    let finalBuffer = initialBuffer;
+    let finalText = textPart?.text || "";
+    let qaResult = null;
+    let latestHybridPayload = null;
 
-    const tempPath = `uploads/generated-${Date.now()}.png`;
-    fs.writeFileSync(tempPath, buffer);
+    const primaryReferenceBuffer =
+      uploadedImages.length > 0 && fs.existsSync(uploadedImages[0].path)
+        ? fs.readFileSync(uploadedImages[0].path)
+        : null;
 
-    const imageUrl = await uploadToCloudinary(tempPath);
-    fs.unlinkSync(tempPath);
+    if (deepAnalysis) {
+      qaResult = await runDeepAnalysisLoop({
+        initialCandidate: {
+          buffer: initialBuffer,
+          mimeType: initialMimeType,
+          text: finalText,
+        },
+        repairStrategy: "image_edit",
+        maxRepairAttempts: 2,
+        inspectCandidateFn: async (cand) => {
+          if (primaryReferenceBuffer) {
+            const hybridOut = await runHybridVisualInspection({
+              generatedBuffer: cand.buffer,
+              generatedMimeType: cand.mimeType || "image/png",
+              referenceBuffer: primaryReferenceBuffer,
+              prompt,
+              modelName: "gemini-3.8-flash",
+            });
+            latestHybridPayload = hybridOut;
+            return {
+              ...hybridOut.geminiBaseline,
+              passed: hybridOut.hybridResult.passed,
+              inspectionStatus: hybridOut.hybridResult.status,
+              summary:
+                hybridOut.hybridResult.reasons?.join(" ") ||
+                hybridOut.geminiBaseline.summary,
+            };
+          }
+          return inspectVisualBuffer({
+            buffer: cand.buffer,
+            mimeType: cand.mimeType || "image/png",
+            mediaType: "image",
+            prompt,
+            modelName: "gemini-3.8-flash",
+          });
+        },
+        generateCandidateFn: async ({ previousCandidate, inspection }) => {
+          const findingsText = (inspection?.defects || [])
+            .map((d) => `- ${d.category}: ${d.description}${d.recommendation ? ` (Fix: ${d.recommendation})` : ""}`)
+            .join("\n");
+          const complianceNote =
+            inspection?.promptCompliance && !inspection.promptCompliance.compliant
+              ? `\nPrompt compliance issue: ${inspection.promptCompliance.notes}`
+              : "";
+          const repairPrompt = `You are repairing an AI-generated image to fix quality defects and ensure prompt compliance.
+Original Prompt: ${prompt}${styleInstruction}
+Detected Issues to Fix:
+${findingsText || inspection?.summary || "Fix visual artifacts and improve fidelity to the prompt."}${complianceNote}
+
+Edit the attached image to resolve all listed issues while preserving the intended scene and composition.`;
+
+          const repairRes = await model.generateContent({
+            contents: [
+              {
+                role: "user",
+                parts: [
+                  {
+                    inlineData: {
+                      mimeType: previousCandidate.mimeType || "image/png",
+                      data: previousCandidate.buffer.toString("base64"),
+                    },
+                  },
+                  { text: repairPrompt },
+                ],
+              },
+            ],
+            generationConfig: {
+              responseModalities: ["IMAGE", "TEXT"],
+              imageConfig: { aspectRatio: aspectRatio || "1:1" },
+            },
+          });
+
+          const repairParts = repairRes.response?.candidates?.[0]?.content?.parts || [];
+          const repairedImgPart = repairParts.find((p) => p.inlineData);
+          if (!repairedImgPart?.inlineData?.data) return null;
+
+          return {
+            buffer: Buffer.from(repairedImgPart.inlineData.data, "base64"),
+            mimeType: repairedImgPart.inlineData.mimeType || "image/png",
+            text: repairParts.find((p) => p.text)?.text || finalText,
+            repairPrompt,
+          };
+        },
+      });
+
+      finalBuffer = qaResult.candidate.buffer;
+      finalText = qaResult.candidate.text || finalText;
+    }
+
+    if (!fs.existsSync("uploads")) fs.mkdirSync("uploads", { recursive: true });
+    tempGeneratedPath = `uploads/generated-${Date.now()}.png`;
+    fs.writeFileSync(tempGeneratedPath, finalBuffer);
+
+    const imageUrl = await uploadToCloudinary(tempGeneratedPath);
+    safeUnlink(tempGeneratedPath);
+    tempGeneratedPath = null;
 
     let drawingUrl = null;
-
-    if (drawingImage.length > 0) {
+    if (drawingImage.length > 0 && fs.existsSync(drawingImage[0].path)) {
       drawingUrl = await uploadToCloudinary(drawingImage[0].path);
-
-      fs.unlinkSync(drawingImage[0].path);
+      safeUnlink(drawingImage[0].path);
     }
-    let uploadedImageUrls = [];
 
+    const uploadedImageUrls = [];
     if (uploadedImages.length > 0) {
       for (const img of uploadedImages) {
-        const url = await uploadToCloudinary(img.path);
-        uploadedImageUrls.push(url);
-
         if (fs.existsSync(img.path)) {
-          fs.unlinkSync(img.path);
+          const url = await uploadToCloudinary(img.path);
+          uploadedImageUrls.push(url);
+          safeUnlink(img.path);
         }
       }
     }
 
-    const { projectId, createNewProject } = req.body;
     let generatedProject = null;
+    let savedAsset = null;
+    const stableClientImageId = req.body.clientImageId || null;
+
+    const qaMetadata = deepAnalysis
+      ? {
+          deepAnalysis: true,
+          qaStatus: qaResult.qaStatus,
+          qaApproved: qaResult.approved,
+          repairAttempts: qaResult.repairAttempts,
+          recheckOutcome: qaResult.recheckOutcome,
+        }
+      : { deepAnalysis: false };
 
     if (projectId) {
       try {
         const existingProject = await Project.findById(projectId);
         const liveBranchId = existingProject?.liveBranch || null;
-        await ProjectAsset.create({
+        savedAsset = await ProjectAsset.create({
           project: projectId,
           branch: liveBranchId,
           user: req.user?.id || null,
@@ -287,7 +415,12 @@ Using the attached BASE IMAGE as the visual foundation, generate an updated vers
           mediaUrl: imageUrl,
           model: modelName || "gemini-3.1-flash-image-preview",
           prompt,
-          metadata: { aspectRatio, style },
+          metadata: {
+            aspectRatio,
+            style,
+            ...(uploadedImageUrls.length > 0 ? { referenceImageUrls: uploadedImageUrls } : {}),
+            ...qaMetadata,
+          },
         });
       } catch (err) {
         console.warn("Could not save asset to project:", err.message);
@@ -300,7 +433,7 @@ Using the attached BASE IMAGE as the visual foundation, generate an updated vers
         title: prompt.slice(0, 60),
         mediaUrl: imageUrl,
         model: modelName || "gemini-3.1-flash-image-preview",
-        metadata: { aspectRatio, style },
+        metadata: { aspectRatio, style, ...qaMetadata },
         image: {
           parentId: null,
           uploadedImages: uploadedImageUrls,
@@ -308,26 +441,101 @@ Using the attached BASE IMAGE as the visual foundation, generate an updated vers
           modelName,
           aspectRatio,
           generatedAt: Date.now(),
+          ...qaMetadata,
         },
       });
+      savedAsset = generatedProject?.asset || null;
+    }
+
+    const resolvedAssetId = savedAsset?._id || null;
+    const resolvedImageId =
+      stableClientImageId ||
+      generatedProject?.image?.id ||
+      resolvedAssetId?.toString() ||
+      `node-${Date.now()}`;
+    const resolvedCommitId = generatedProject?.commit?._id || null;
+    const resolvedVersion = generatedProject?.commit?.version || null;
+
+    let report = null;
+    if (deepAnalysis) {
+      await GenerationJob.create({
+        project: projectId || generatedProject?.project?._id || null,
+        user: req.user?.id || null,
+        type: "image",
+        model: modelName || "gemini-3.1-flash-image-preview",
+        status: "completed",
+        progress: 100,
+        input: { prompt, aspectRatio, style, deepAnalysis: true },
+        output: {
+          imageUrl,
+          qaStatus: qaResult.qaStatus,
+          qaApproved: qaResult.approved,
+          repairAttempts: qaResult.repairAttempts,
+          recheckOutcome: qaResult.recheckOutcome,
+        },
+      });
+
+      report = await persistImageDeepAnalysisReport({
+        projectId: projectId || generatedProject?.project?._id || null,
+        userId: req.user?.id || null,
+        mediaUrl: imageUrl,
+        prompt,
+        modelName: "gemini-3.8-flash",
+        assetId: resolvedAssetId,
+        imageId: resolvedImageId,
+        commitId: resolvedCommitId,
+        version: resolvedVersion,
+        referenceImageUrls: uploadedImageUrls,
+        inspectionMethod: latestHybridPayload ? "hybrid" : "gemini_baseline",
+        geminiBaseline: latestHybridPayload?.geminiBaseline || qaResult.inspection || null,
+        dinov2Comparison: latestHybridPayload?.dinov2Comparison || null,
+        hybridResult: latestHybridPayload?.hybridResult || null,
+        qaResult,
+      });
+
+      if (savedAsset) {
+        savedAsset.metadata = {
+          ...(savedAsset.metadata || {}),
+          reportId: report._id.toString(),
+          imageId: resolvedImageId,
+        };
+        await savedAsset.save();
+      }
     }
 
     return res.status(201).json({
       image: imageUrl,
-      text: textPart?.text || "",
+      text: finalText,
       drawingImage: drawingUrl,
       uploadedImages: uploadedImageUrls,
-      imageId: generatedProject?.image?.id || `node-${Date.now()}`,
+      imageId: resolvedImageId,
+      assetId: resolvedAssetId ? resolvedAssetId.toString() : null,
       project: generatedProject?.project || null,
       branch: generatedProject?.branch || null,
       commit: generatedProject?.commit || null,
       aspectRatio,
       modelName,
+      deepAnalysis,
+      ...(deepAnalysis
+        ? {
+            qaStatus: qaResult.qaStatus,
+            qaApproved: qaResult.approved,
+            repairAttempts: qaResult.repairAttempts,
+            recheckOutcome: qaResult.recheckOutcome,
+            repairStrategy: qaResult.repairStrategy,
+            reportId: report?._id?.toString() || null,
+            report,
+          }
+        : {}),
     });
-
   } catch (error) {
     return res.status(500).json({
       message: error.message,
     });
+  } finally {
+    safeUnlink(tempGeneratedPath);
+    for (const f of [...uploadedImages, ...previousImage, ...drawingImage]) {
+      safeUnlink(f?.path);
+    }
   }
 };

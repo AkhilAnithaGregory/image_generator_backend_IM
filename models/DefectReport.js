@@ -91,7 +91,7 @@ const defectReportSchema = new mongoose.Schema(
     },
     inspectionStatus: {
       type: String,
-      enum: ["PASS", "WARNING", "DEFECT_DETECTED", "FAIL"],
+      enum: ["PASS", "WARNING", "DEFECT_DETECTED", "FAIL", "PRODUCT_INCONSISTENCY"],
       default: "PASS",
     },
     defectCount: {
@@ -112,6 +112,92 @@ const defectReportSchema = new mongoose.Schema(
     finalAssessment: {
       type: String,
       required: true,
+    },
+    source: {
+      type: String,
+      enum: ["manual", "deep_analysis"],
+      default: "manual",
+      index: true,
+    },
+    deepAnalysis: {
+      type: Boolean,
+      default: false,
+    },
+    qaApproved: {
+      type: Boolean,
+      default: null,
+    },
+    assetId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "ProjectAsset",
+      default: null,
+      index: true,
+    },
+    imageId: {
+      type: String,
+      default: null,
+      index: true,
+    },
+    commitId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Commit",
+      default: null,
+    },
+    version: {
+      type: Number,
+      default: null,
+    },
+    repairAttempts: {
+      type: Number,
+      default: 0,
+    },
+    recheckOutcome: {
+      type: String,
+      enum: [
+        "not_needed",
+        "passed_initial",
+        "passed_after_repair",
+        "failed_after_repairs",
+        "inspection_error",
+        null,
+      ],
+      default: null,
+    },
+    repairHistory: [
+      {
+        attempt: Number,
+        strategy: String,
+        promptUsed: String,
+        status: String,
+        defectCount: Number,
+        summary: String,
+      },
+    ],
+    promptCompliance: {
+      type: mongoose.Schema.Types.Mixed,
+      default: null,
+    },
+    referenceImageUrls: [
+      {
+        type: String,
+      },
+    ],
+    inspectionMethod: {
+      type: String,
+      enum: ["gemini_baseline", "hybrid"],
+      default: "gemini_baseline",
+    },
+    geminiBaseline: {
+      type: mongoose.Schema.Types.Mixed,
+      default: null,
+    },
+    dinov2Comparison: {
+      type: mongoose.Schema.Types.Mixed,
+      default: null,
+    },
+    hybridResult: {
+      type: mongoose.Schema.Types.Mixed,
+      default: null,
     },
     metadata: {
       type: mongoose.Schema.Types.Mixed,

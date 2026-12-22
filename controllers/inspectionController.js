@@ -1,10 +1,24 @@
 import fs from "fs";
+import mongoose from "mongoose";
 import { GoogleGenerativeAI } from "@google/generative-ai";
 import cloudinary from "../config/cloudinary.js";
 import DefectReport from "../models/DefectReport.js";
 import ProjectAsset from "../models/ProjectAsset.js";
 import { createGeneratedProject } from "../helper/createGeneratedProject.js";
 import { checkProjectAccess } from "../helper/projectHelper.js";
+import { parseStrictJsonResponse } from "../services/deepAnalysisService.js";
+import { compareReferenceWithDinov2 } from "../services/dinov2Service.js";
+import { combineGeminiAndDinov2 } from "../services/hybridInspectionService.js";
+
+const safeUnlink = (filePath) => {
+  if (filePath && fs.existsSync(filePath)) {
+    try {
+      fs.unlinkSync(filePath);
+    } catch {
+      // ignore cleanup error
+    }
+  }
+};
 
 const uploadMediaToCloudinary = async (filePath, isVideo = false) => {
   const result = await cloudinary.uploader.upload(filePath, {
@@ -15,6 +29,8 @@ const uploadMediaToCloudinary = async (filePath, isVideo = false) => {
 };
 
 export const analyzeDefects = async (req, res) => {
+  const file = req.files?.media?.[0] || req.file;
+  const referenceFile = req.files?.referenceMedia?.[0] || null;
   try {
     const {
       prompt = "Detect any scratches, cracks, physical damage, missing objects, visual inconsistencies, or unexpected defects.",
@@ -22,7 +38,6 @@ export const analyzeDefects = async (req, res) => {
       projectId,
     } = req.body;
 
-    const file = req.file;
     if (!file || !fs.existsSync(file.path)) {
       return res.status(400).json({ message: "An image or video file is required for inspection" });
     }
@@ -85,29 +100,59 @@ CRITICAL: You MUST respond in pure valid JSON format with NO markdown fences, NO
       contents: [{ role: "user", parts: contents }],
     });
 
-    const responseText = result.response?.text() || "{}";
-    let parsedReport = {};
+    const responseText = result.response?.text() || "";
+    const strictParsed = parseStrictJsonResponse(responseText);
+    const parsedReport = strictParsed.ok
+      ? strictParsed.data
+      : {
+          summary: strictParsed.error || "Inspection model returned a malformed response.",
+          inspectionStatus: "FAIL",
+          defectCount: 0,
+          defectCategories: [],
+          defects: [],
+          recommendations: ["Retry inspection or review media manually"],
+          finalAssessment: `Inspection failed due to malformed model response: ${strictParsed.error}`,
+        };
 
-    try {
-      // Clean up markdown block if model included it
-      const cleanedJson = responseText
-        .replace(/```json/g, "")
-        .replace(/```/g, "")
-        .trim();
-      parsedReport = JSON.parse(cleanedJson);
-    } catch {
-      parsedReport = {
-        summary: responseText.slice(0, 200),
-        inspectionStatus: "PASS",
-        defectCount: 0,
-        defectCategories: [],
-        defects: [],
-        recommendations: ["Review manual inspection log"],
-        finalAssessment: responseText,
-      };
+    safeUnlink(file.path);
+
+    // Preserve Method A (Gemini Baseline) independently
+    const geminiBaseline = {
+      ok: strictParsed.ok,
+      passed:
+        strictParsed.ok &&
+        (parsedReport.inspectionStatus || "FAIL") === "PASS" &&
+        (parsedReport.defects?.length || 0) === 0,
+      inspectionStatus: parsedReport.inspectionStatus || "FAIL",
+      summary: parsedReport.summary || "Inspection completed.",
+      defectCount: parsedReport.defects?.length || 0,
+      defects: parsedReport.defects || [],
+      recommendations: parsedReport.recommendations || [],
+    };
+
+    // Method B: DINOv2 reference comparison + Hybrid verdict when reference image is supplied
+    let referenceImageUrls = [];
+    let dinov2Comparison = null;
+    let hybridResult = null;
+    let inspectionMethod = "gemini_baseline";
+
+    if (!isVideo && referenceFile && fs.existsSync(referenceFile.path)) {
+      const refBuffer = fs.readFileSync(referenceFile.path);
+      const refUrl = await uploadMediaToCloudinary(referenceFile.path, false);
+      referenceImageUrls = [refUrl];
+      safeUnlink(referenceFile.path);
+
+      dinov2Comparison = await compareReferenceWithDinov2({
+        referenceBuffer: refBuffer,
+        generatedBuffer: fileBuffer,
+      });
+
+      hybridResult = combineGeminiAndDinov2({
+        geminiBaseline,
+        dinov2Comparison,
+      });
+      inspectionMethod = "hybrid";
     }
-
-    if (fs.existsSync(file.path)) fs.unlinkSync(file.path);
 
     // Save DefectReport in DB
     const report = await DefectReport.create({
@@ -125,6 +170,11 @@ CRITICAL: You MUST respond in pure valid JSON format with NO markdown fences, NO
       defects: parsedReport.defects || [],
       recommendations: parsedReport.recommendations || [],
       finalAssessment: parsedReport.finalAssessment || "Assessment completed.",
+      referenceImageUrls,
+      inspectionMethod,
+      geminiBaseline,
+      dinov2Comparison,
+      hybridResult,
       metadata: {
         originalFilename: file.originalname,
         boundingBoxFormat: "percent",
@@ -182,7 +232,25 @@ CRITICAL: You MUST respond in pure valid JSON format with NO markdown fences, NO
   } catch (error) {
     console.error("Defect analysis error:", error);
     return res.status(500).json({ message: error.message || "Defect analysis failed" });
+  } finally {
+    safeUnlink(file?.path);
+    safeUnlink(referenceFile?.path);
   }
+};
+
+export const checkReportAccess = async (report, userId, checkProjectAccessFn = checkProjectAccess) => {
+  if (!report) {
+    return { error: "Inspection report not found", status: 404 };
+  }
+  if (report.project) {
+    const { error } = await checkProjectAccessFn(report.project, userId);
+    if (error) return { error, status: error === "Project not found" ? 404 : 403 };
+    return { ok: true };
+  }
+  if (!report.user || report.user.toString() !== String(userId)) {
+    return { error: "Unauthorized", status: 403 };
+  }
+  return { ok: true };
 };
 
 export const getReports = async (req, res) => {
@@ -207,15 +275,38 @@ export const getReports = async (req, res) => {
   }
 };
 
+export const getReportByImageId = async (req, res) => {
+  try {
+    const { imageId } = req.params;
+    if (!imageId) {
+      return res.status(400).json({ message: "imageId is required" });
+    }
+
+    const orFilters = [{ imageId: String(imageId) }];
+    if (mongoose.Types.ObjectId.isValid(imageId)) {
+      orFilters.push({ assetId: imageId }, { commitId: imageId });
+    }
+
+    const report = await DefectReport.findOne({ $or: orFilters }).sort({ createdAt: -1 });
+    const access = await checkReportAccess(report, req.user.id);
+    if (access.error) {
+      return res.status(access.status).json({ message: access.error });
+    }
+
+    return res.status(200).json({ success: true, report });
+  } catch (error) {
+    return res.status(500).json({ message: error.message });
+  }
+};
+
 export const getReportById = async (req, res) => {
   try {
     const { id } = req.params;
     const report = await DefectReport.findById(id);
-    if (!report) {
-      return res.status(404).json({ message: "Inspection report not found" });
+    const access = await checkReportAccess(report, req.user.id);
+    if (access.error) {
+      return res.status(access.status).json({ message: access.error });
     }
-    const { error } = await checkProjectAccess(report.project, req.user.id);
-    if (error) return res.status(403).json({ message: error });
     return res.status(200).json({ success: true, report });
   } catch (error) {
     return res.status(500).json({ message: error.message });
@@ -226,9 +317,10 @@ export const deleteReport = async (req, res) => {
   try {
     const { id } = req.params;
     const report = await DefectReport.findById(id);
-    if (!report) return res.status(404).json({ message: "Inspection report not found" });
-    const { error } = await checkProjectAccess(report.project, req.user.id);
-    if (error) return res.status(403).json({ message: error });
+    const access = await checkReportAccess(report, req.user.id);
+    if (access.error) {
+      return res.status(access.status).json({ message: access.error });
+    }
     await report.deleteOne();
     await ProjectAsset.deleteMany({ "metadata.reportId": id });
     return res.status(200).json({ success: true, message: "Report deleted successfully" });
