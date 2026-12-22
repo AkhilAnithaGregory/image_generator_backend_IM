@@ -6,14 +6,18 @@ import path from "node:path";
 
 import DefectReport from "../models/DefectReport.js";
 import { cosineSimilarity, compareReferenceWithDinov2 } from "../services/dinov2Service.js";
-import { combineGeminiAndDinov2, runHybridVisualInspection } from "../services/hybridInspectionService.js";
+import {
+  combineGeminiAndDinov2,
+  runHybridVisualInspection,
+  resolveHybridThresholds,
+} from "../services/hybridInspectionService.js";
 import {
   computeBoundingBoxIoU,
   evaluateLabeledDataset,
   calibrateDinov2Threshold,
   findSplitReferenceOverlap,
 } from "../services/evaluationService.js";
-import { runThesisEvaluation } from "../scripts/evaluateThesis.js";
+import { runThesisEvaluation, inferImageMimeType } from "../scripts/evaluateThesis.js";
 
 test("1. DefectReport schema accepts PRODUCT_INCONSISTENCY and preserves existing enum statuses", async () => {
   const validStatuses = ["PASS", "WARNING", "DEFECT_DETECTED", "FAIL", "PRODUCT_INCONSISTENCY"];
@@ -357,4 +361,130 @@ test("8. runThesisEvaluation runs mocked inference with product_bbox fallback an
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("9. inferImageMimeType detects PNG, JPEG, and WebP and rejects unsupported formats", () => {
+  assert.equal(inferImageMimeType("sample.png"), "image/png");
+  assert.equal(inferImageMimeType("SAMPLE.JPG"), "image/jpeg");
+  assert.equal(inferImageMimeType("photo.jpeg"), "image/jpeg");
+  assert.equal(inferImageMimeType("render.webp"), "image/webp");
+  assert.throws(() => inferImageMimeType("image.bmp"), /Unsupported image format/);
+  assert.throws(() => inferImageMimeType("noext"), /Unsupported image format/);
+});
+
+test("10. Threshold boundary handling enforces borderline >= similarityThreshold and records calibrated thresholds", async () => {
+  const clamped = resolveHybridThresholds({
+    dinov2SimilarityThreshold: 0.9,
+    dinov2BorderlineThreshold: 0.85,
+  });
+  assert.equal(clamped.similarityThreshold, 0.9);
+  assert.equal(clamped.borderlineThreshold, 0.9);
+  assert.equal(clamped.borderlineAdjusted, true);
+
+  const borderlineHybrid = combineGeminiAndDinov2({
+    geminiBaseline: { ok: true, passed: true, inspectionStatus: "PASS" },
+    dinov2Comparison: { available: true, similarityScore: 0.8 },
+    config: { dinov2SimilarityThreshold: 0.75, dinov2BorderlineThreshold: 0.85 },
+  });
+  assert.equal(borderlineHybrid.status, "WARNING");
+  assert.equal(borderlineHybrid.requiresReview, true);
+  assert.equal(borderlineHybrid.hasDefect, false);
+  assert.equal(borderlineHybrid.passed, false);
+
+  const valDataset = [
+    { id: "v1", referenceId: "r1", groundTruthHasDefect: true, dinov2Similarity: 0.82 },
+    { id: "v2", referenceId: "r2", groundTruthHasDefect: false, dinov2Similarity: 0.95 },
+  ];
+  const testDataset = [
+    {
+      id: "t1",
+      referenceId: "r3",
+      groundTruthHasDefect: false,
+      geminiPrediction: { hasDefect: false },
+      dinov2Similarity: 0.88,
+    },
+  ];
+  const report = await runThesisEvaluation({
+    valDataset,
+    testDataset,
+    minThreshold: 0.85,
+    maxThreshold: 0.9,
+    step: 0.05,
+    borderlineThreshold: 0.85,
+  });
+  assert.ok(report.experimentConfig.dinov2SimilarityThreshold >= 0.85);
+  assert.ok(
+    report.experimentConfig.borderlineThreshold >= report.experimentConfig.dinov2SimilarityThreshold
+  );
+  assert.equal(
+    report.calibration.effectiveBorderlineThreshold,
+    report.experimentConfig.borderlineThreshold
+  );
+});
+
+test("11. Configurable model selection and MIME types are passed to inference and recorded in metadata", async () => {
+  const seenCalls = [];
+  const testDataset = [
+    {
+      id: "m1",
+      referenceId: "ref-m1",
+      referenceImagePath: "ref1.jpg",
+      generatedImagePath: "gen1.webp",
+      groundTruthHasDefect: false,
+    },
+  ];
+
+  const report = await runThesisEvaluation({
+    testDataset,
+    runInference: true,
+    geminiModel: "gemini-2.5-flash",
+    dinov2Model: "Xenova/dinov2-base",
+    readFileFn: (p) => Buffer.from(`bytes-${p}`),
+    inspectFn: async (params) => {
+      seenCalls.push(params);
+      return {
+        geminiBaseline: { ok: true, passed: true, inspectionStatus: "PASS", defects: [] },
+        dinov2Comparison: { available: true, similarityScore: 0.93, regionMode: "full_image" },
+        hybridResult: { hasDefect: false, status: "PASS" },
+      };
+    },
+  });
+
+  assert.equal(seenCalls.length, 1);
+  assert.equal(seenCalls[0].modelName, "gemini-2.5-flash");
+  assert.equal(seenCalls[0].dinov2ModelId, "Xenova/dinov2-base");
+  assert.equal(seenCalls[0].referenceMimeType, "image/jpeg");
+  assert.equal(seenCalls[0].generatedMimeType, "image/webp");
+  assert.equal(report.experimentConfig.geminiModel, "gemini-2.5-flash");
+  assert.equal(report.experimentConfig.dinov2Model, "Xenova/dinov2-base");
+});
+
+test("12. Explicit hybrid prediction error marks hybrid unavailable without reconstructing from Gemini/DINOv2", () => {
+  const dataset = [
+    {
+      id: "h1",
+      groundTruthHasDefect: true,
+      geminiPrediction: { hasDefect: true },
+      dinov2Similarity: 0.5,
+      hybridPrediction: { hasDefect: false, error: "Hybrid combiner crashed" },
+    },
+    {
+      id: "h2",
+      groundTruthHasDefect: false,
+      geminiPrediction: { hasDefect: false },
+      dinov2Similarity: 0.92,
+      hybridPrediction: { hasDefect: false, status: "PASS" },
+    },
+  ];
+
+  const metrics = evaluateLabeledDataset(dataset, { dinov2Threshold: 0.75 });
+  assert.equal(metrics.sampleCount, 2);
+  assert.equal(metrics.methodA_geminiBaseline.evaluatedSamples, 2);
+  assert.equal(metrics.methodA_geminiBaseline.unavailableSamples, 0);
+  assert.equal(metrics.methodB_dinov2Only.evaluatedSamples, 2);
+  assert.equal(metrics.methodB_dinov2Only.unavailableSamples, 0);
+  assert.equal(metrics.methodC_hybrid.evaluatedSamples, 1);
+  assert.equal(metrics.methodC_hybrid.unavailableSamples, 1);
+  assert.equal(metrics.perSampleResults[0].hybridHasDefect, null);
+  assert.ok(metrics.perSampleResults[0].inferenceError.includes("hybrid: Hybrid combiner crashed"));
 });

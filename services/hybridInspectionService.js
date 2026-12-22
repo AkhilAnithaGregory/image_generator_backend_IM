@@ -8,6 +8,22 @@ export const DEFAULT_HYBRID_CONFIG = {
 };
 
 /**
+ * Resolve and validate hybrid thresholds so borderlineThreshold >= similarityThreshold.
+ */
+export const resolveHybridThresholds = (config = DEFAULT_HYBRID_CONFIG) => {
+  const rawSim = Number(config?.dinov2SimilarityThreshold);
+  const rawBorderline = Number(config?.dinov2BorderlineThreshold);
+  const similarityThreshold = Number.isFinite(rawSim) ? rawSim : 0.75;
+  const requestedBorderline = Number.isFinite(rawBorderline) ? rawBorderline : 0.85;
+  const borderlineThreshold = Math.max(similarityThreshold, requestedBorderline);
+  return {
+    similarityThreshold,
+    borderlineThreshold,
+    borderlineAdjusted: borderlineThreshold !== requestedBorderline,
+  };
+};
+
+/**
  * Combine Method A (Gemini baseline inspection) and Method B (DINOv2 reference similarity)
  * transparently using a configurable rule without arbitrary score averaging.
  */
@@ -16,8 +32,8 @@ export const combineGeminiAndDinov2 = ({
   dinov2Comparison,
   config = DEFAULT_HYBRID_CONFIG,
 }) => {
-  const threshold = config.dinov2SimilarityThreshold ?? 0.75;
-  const borderline = config.dinov2BorderlineThreshold ?? 0.85;
+  const { similarityThreshold: threshold, borderlineThreshold: borderline } =
+    resolveHybridThresholds(config);
   const geminiFailed = !geminiBaseline?.ok || !geminiBaseline?.passed;
   const hasDinov2 = Boolean(dinov2Comparison?.available && typeof dinov2Comparison?.similarityScore === "number");
   const sim = hasDinov2 ? dinov2Comparison.similarityScore : null;
@@ -90,6 +106,7 @@ export const runHybridVisualInspection = async ({
   generatedBuffer,
   generatedMimeType = "image/png",
   referenceBuffer = null,
+  referenceMimeType = "image/png",
   prompt = "",
   inspectionFocus = "",
   modelName = "gemini-3.8-flash",
@@ -115,6 +132,8 @@ export const runHybridVisualInspection = async ({
     ? await compareReferenceWithDinov2({
         referenceBuffer,
         generatedBuffer,
+        referenceMimeType,
+        generatedMimeType,
         referenceCropBox,
         generatedCropBox,
         modelId: dinov2ModelId,

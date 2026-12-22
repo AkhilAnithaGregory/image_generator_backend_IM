@@ -147,11 +147,15 @@ export const evaluateLabeledDataset = (dataset = [], options = {}) => {
         : null;
     const dinov2Pred = sim !== null ? sim < dinov2Threshold : null;
 
+    const hasExplicitHybridError = Boolean(item.hybridPrediction?.error);
     let hybPred = null;
     let hybStatus = item.hybridPrediction?.status || null;
-    if (item.hybridPrediction && typeof item.hybridPrediction.hasDefect === "boolean" && !item.hybridPrediction.error) {
+    if (hasExplicitHybridError) {
+      hybPred = null;
+      hybStatus = item.hybridPrediction?.status || "FAIL";
+    } else if (item.hybridPrediction && typeof item.hybridPrediction.hasDefect === "boolean") {
       hybPred = Boolean(item.hybridPrediction.hasDefect);
-    } else if (hasGemini) {
+    } else if (!item.hybridPrediction && hasGemini) {
       hybPred = Boolean(gemPred || (dinov2Pred === true));
       if (!hybStatus) {
         hybStatus = gemPred ? "DEFECT_DETECTED" : dinov2Pred ? "PRODUCT_INCONSISTENCY" : "PASS";

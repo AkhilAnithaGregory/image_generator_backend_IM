@@ -13,6 +13,7 @@ import {
   DEFAULT_HYBRID_CONFIG,
   runHybridVisualInspection,
   combineGeminiAndDinov2,
+  resolveHybridThresholds,
 } from "../services/hybridInspectionService.js";
 import {
   evaluateLabeledDataset,
@@ -20,6 +21,30 @@ import {
   findSplitReferenceOverlap,
   formatEvaluationCsv,
 } from "../services/evaluationService.js";
+
+const EXTENSION_MIME_MAP = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+};
+
+/**
+ * Infer image MIME type from file extension. Throws explicitly on unsupported formats.
+ */
+export const inferImageMimeType = (filePath) => {
+  if (!filePath || typeof filePath !== "string") {
+    throw new Error("Image file path is required to infer MIME type.");
+  }
+  const ext = path.extname(filePath).toLowerCase();
+  const mime = EXTENSION_MIME_MAP[ext];
+  if (!mime) {
+    throw new Error(
+      `Unsupported image format "${ext || "(none)"}" for "${filePath}". Supported formats: .png, .jpg, .jpeg, .webp.`
+    );
+  }
+  return mime;
+};
 
 const getArgValue = (args, flag) => {
   const idx = args.indexOf(flag);
@@ -45,12 +70,18 @@ const runDatasetInference = async ({
       Boolean(entry.referenceProductBox && entry.generatedProductBox);
 
     try {
+      const generatedMimeType = inferImageMimeType(entry.generatedImagePath);
+      const referenceMimeType = entry.referenceImagePath
+        ? inferImageMimeType(entry.referenceImagePath)
+        : "image/png";
       const genBuf = readFileFn(entry.generatedImagePath);
       const refBuf = entry.referenceImagePath ? readFileFn(entry.referenceImagePath) : null;
 
       const res = await inspectFn({
         generatedBuffer: genBuf,
+        generatedMimeType,
         referenceBuffer: refBuf,
+        referenceMimeType,
         prompt: entry.prompt || "Product image inspection",
         modelName: geminiModel,
         dinov2ModelId: dinov2Model,
@@ -130,8 +161,14 @@ export const runThesisEvaluation = async ({
   inspectFn = runHybridVisualInspection,
   readFileFn = (p) => fs.readFileSync(path.resolve(p)),
 } = {}) => {
+  const initialThresholds = resolveHybridThresholds({
+    dinov2SimilarityThreshold: threshold,
+    dinov2BorderlineThreshold: borderlineThreshold,
+  });
+
   let calibration = null;
-  let activeThreshold = threshold;
+  let activeThreshold = initialThresholds.similarityThreshold;
+  let activeBorderlineThreshold = initialThresholds.borderlineThreshold;
   let totalFailures = 0;
   const splitWarnings = [];
 
@@ -148,7 +185,7 @@ export const runThesisEvaluation = async ({
       const valRun = await runDatasetInference({
         dataset: valDataset,
         threshold: activeThreshold,
-        borderlineThreshold,
+        borderlineThreshold: activeBorderlineThreshold,
         regionModeOption,
         geminiModel,
         dinov2Model,
@@ -164,7 +201,14 @@ export const runThesisEvaluation = async ({
       max: maxThreshold,
       step,
     });
-    activeThreshold = calibration.selectedThreshold;
+    const calibratedThresholds = resolveHybridThresholds({
+      dinov2SimilarityThreshold: calibration.selectedThreshold,
+      dinov2BorderlineThreshold: borderlineThreshold,
+    });
+    activeThreshold = calibratedThresholds.similarityThreshold;
+    activeBorderlineThreshold = calibratedThresholds.borderlineThreshold;
+    calibration.effectiveBorderlineThreshold = activeBorderlineThreshold;
+    calibration.borderlineAdjusted = calibratedThresholds.borderlineAdjusted;
   }
 
   let testPrepared = testDataset;
@@ -172,7 +216,7 @@ export const runThesisEvaluation = async ({
     const testRun = await runDatasetInference({
       dataset: testDataset,
       threshold: activeThreshold,
-      borderlineThreshold,
+      borderlineThreshold: activeBorderlineThreshold,
       regionModeOption,
       geminiModel,
       dinov2Model,
@@ -210,7 +254,7 @@ export const runThesisEvaluation = async ({
           config: {
             ...DEFAULT_HYBRID_CONFIG,
             dinov2SimilarityThreshold: activeThreshold,
-            dinov2BorderlineThreshold: borderlineThreshold,
+            dinov2BorderlineThreshold: activeBorderlineThreshold,
           },
         });
         return {
@@ -242,7 +286,7 @@ export const runThesisEvaluation = async ({
       geminiPromptVersion: GEMINI_INSPECTION_PROMPT_VERSION,
       geminiTemperature: GEMINI_INSPECTION_TEMPERATURE,
       dinov2SimilarityThreshold: activeThreshold,
-      borderlineThreshold,
+      borderlineThreshold: activeBorderlineThreshold,
       hybridRuleVersion: DEFAULT_HYBRID_CONFIG.combinationRuleVersion,
       regionComparisonMode: usedModes.length === 1 ? usedModes[0] : "mixed",
       requestedRegionMode: regionModeOption,
@@ -285,6 +329,8 @@ async function main() {
   const outJsonPath = getArgValue(args, "--out-json");
   const outCsvPath = getArgValue(args, "--out-csv");
   const regionModeOption = getArgValue(args, "--region-mode") || "auto";
+  const geminiModel = getArgValue(args, "--gemini-model") || "gemini-3.8-flash";
+  const dinov2Model = getArgValue(args, "--dinov2-model") || DEFAULT_DINOV2_MODEL;
 
   const thresholdArg = getArgValue(args, "--threshold");
   const minArg = getArgValue(args, "--min-threshold");
@@ -293,7 +339,7 @@ async function main() {
 
   if (!testPath) {
     console.error(
-      "Usage: node scripts/evaluateThesis.js --test-dataset <test.json> [--val-dataset <val.json>] [--run-inference] [--threshold 0.75] [--region-mode auto|full_image|product_bbox] [--out-json out.json] [--out-csv out.csv]"
+      "Usage: node scripts/evaluateThesis.js --test-dataset <test.json> [--val-dataset <val.json>] [--run-inference] [--gemini-model <id>] [--dinov2-model <id>] [--threshold 0.75] [--region-mode auto|full_image|product_bbox] [--out-json out.json] [--out-csv out.csv]"
     );
     process.exit(1);
   }
@@ -324,6 +370,8 @@ async function main() {
     maxThreshold: maxArg ? Number(maxArg) : 0.95,
     step: stepArg ? Number(stepArg) : 0.05,
     regionModeOption,
+    geminiModel,
+    dinov2Model,
     outJsonPath,
     outCsvPath,
   });
