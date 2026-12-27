@@ -156,7 +156,7 @@ CRITICAL: You MUST respond in pure valid JSON format with NO markdown fences, NO
 
     // Save DefectReport in DB
     const report = await DefectReport.create({
-      project: req.user?.id ? null : projectId || null,
+      project: projectId || null,
       user: req.user?.id || null,
       title: `${isVideo ? "Video" : "Image"} Inspection: ${parsedReport.inspectionStatus || "Report"}`,
       mediaUrl,
@@ -183,7 +183,26 @@ CRITICAL: You MUST respond in pure valid JSON format with NO markdown fences, NO
 
     // Also persist in unified ProjectAsset
     let generatedProject = null;
-    if (req.user?.id) {
+    if (projectId) {
+      const existingProject = await Project.findById(projectId).catch(() => null);
+      await ProjectAsset.create({
+        project: projectId,
+        branch: existingProject?.liveBranch || null,
+        user: req.user?.id || null,
+        type: "detect-error",
+        subType: "report",
+        title: report.title,
+        mediaUrl,
+        model: modelName,
+        prompt,
+        metadata: {
+          reportId: report._id,
+          inspectionStatus: report.inspectionStatus,
+          defectCount: report.defectCount,
+          mediaType: isVideo ? "video" : "image",
+        },
+      });
+    } else if (req.user?.id) {
       generatedProject = await createGeneratedProject({
         userId: req.user.id,
         type: "detect-error",
@@ -203,23 +222,6 @@ CRITICAL: You MUST respond in pure valid JSON format with NO markdown fences, NO
         report.project = generatedProject.project._id;
         await report.save();
       }
-    } else if (projectId) {
-      await ProjectAsset.create({
-        project: projectId,
-        user: req.user?.id || null,
-        type: "detect-error",
-        subType: "report",
-        title: report.title,
-        mediaUrl,
-        model: modelName,
-        prompt,
-        metadata: {
-          reportId: report._id,
-          inspectionStatus: report.inspectionStatus,
-          defectCount: report.defectCount,
-          mediaType: isVideo ? "video" : "image",
-        },
-      });
     }
 
     return res.status(201).json({

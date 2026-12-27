@@ -361,7 +361,13 @@ export const generateVideo = async (req, res) => {
       duration,
       aspectRatio,
       deepAnalysis,
-      ...(deepAnalysis ? qaMetadata : {}),
+      ...(deepAnalysis
+        ? {
+            ...qaMetadata,
+            repairHistory: qaResult.repairHistory || [],
+            qaInspection: qaResult.inspection || null,
+          }
+        : {}),
     });
   } catch (error) {
     console.error("Video generation error:", error.message);

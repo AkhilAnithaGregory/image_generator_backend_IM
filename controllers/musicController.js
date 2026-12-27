@@ -71,12 +71,21 @@ export const generateMusic = async (req, res) => {
     const model = genAI.getGenerativeModel({ model: modelName });
 
     const generateCandidate = async (extraInstruction = "") => {
-      const musicalPrompt = `[Genre: ${genre}] [Mood: ${mood}] [Duration: ${duration}s] [Style: ${vocalOption}]
-${instruments ? `[Featured Instruments: ${instruments}]` : ""}
-${lyrics && vocalOption === "vocal" ? `[Lyrics:\n${lyrics}\n]` : ""}
+      const vocalDirective =
+        vocalOption === "vocal"
+          ? lyrics && lyrics.trim()
+            ? `VOCAL TRACK REQUIRED (NOT instrumental): Include clear, audible lead vocals singing these exact lyrics:\n"${lyrics.trim()}"`
+            : "VOCAL TRACK REQUIRED (NOT instrumental): Include expressive lead vocals and sung melody."
+          : "INSTRUMENTAL ONLY: Do NOT include any vocals, singing, or spoken voice.";
+
+      const musicalPrompt = `Genre: ${genre}
+Mood: ${mood}
+STRICT DURATION: Compose this track to be ${duration} seconds long (target exact length: ${duration}s, do NOT default to 60s).
+${vocalDirective}
+${instruments ? `Featured Instruments: ${instruments}` : ""}
 User Description: ${prompt}
 ${extraInstruction ? `Quality Adjustment: ${extraInstruction}` : ""}
-Compose a polished, high-fidelity audio track matching these specifications.`;
+Compose a polished, high-fidelity audio track strictly following the duration, vocal/instrumental arrangement, and lyrics above.`;
 
       const result = await model.generateContent({
         contents: [{ role: "user", parts: [{ text: musicalPrompt }] }],
@@ -251,7 +260,13 @@ Compose a polished, high-fidelity audio track matching these specifications.`;
       mood,
       duration,
       deepAnalysis,
-      ...(deepAnalysis ? qaMetadata : {}),
+      ...(deepAnalysis
+        ? {
+            ...qaMetadata,
+            repairHistory: qaResult.repairHistory || [],
+            qaInspection: qaResult.inspection || null,
+          }
+        : {}),
     });
   } catch (error) {
     console.error("Music generation error:", error.message);

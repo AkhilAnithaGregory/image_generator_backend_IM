@@ -1,4 +1,3 @@
-import { randomBytes } from "crypto";
 import Project from "../models/Project.js";
 import Branch from "../models/Branch.js";
 import Commit from "../models/Commit.js";
@@ -12,16 +11,13 @@ const typeLabels = {
   "detect-error": "Inspection",
 };
 
-const makeProjectName = (type, prompt) => {
-  const label = typeLabels[type] || "Generation";
+const makeProjectName = (_type, prompt) => {
   const subject = String(prompt || "")
     .replace(/[^a-zA-Z0-9\s-]/g, " ")
     .trim()
     .replace(/\s+/g, " ")
-    .slice(0, 40);
-  const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
-  const suffix = randomBytes(3).toString("hex");
-  return `${label} - ${subject || "Untitled"} - ${timestamp}-${suffix}`;
+    .slice(0, 50);
+  return subject || "Untitled Project";
 };
 
 export const createGeneratedProject = async ({

@@ -360,6 +360,53 @@ Edit the attached image to resolve all listed issues while preserving the intend
 
       finalBuffer = qaResult.candidate.buffer;
       finalText = qaResult.candidate.text || finalText;
+    } else {
+      // Automatic single-pass visual inspection on every image generation
+      try {
+        if (primaryReferenceBuffer) {
+          const hybridOut = await runHybridVisualInspection({
+            generatedBuffer: finalBuffer,
+            generatedMimeType: initialMimeType,
+            referenceBuffer: primaryReferenceBuffer,
+            prompt,
+            modelName: "gemini-3.8-flash",
+          });
+          latestHybridPayload = hybridOut;
+          qaResult = {
+            inspection: {
+              ...hybridOut.geminiBaseline,
+              passed: hybridOut.hybridResult.passed,
+              inspectionStatus: hybridOut.hybridResult.status,
+              summary:
+                hybridOut.hybridResult.reasons?.join(" ") ||
+                hybridOut.geminiBaseline.summary,
+            },
+            qaStatus: hybridOut.hybridResult.status,
+            approved: hybridOut.hybridResult.passed,
+            repairAttempts: 0,
+            recheckOutcome: hybridOut.hybridResult.passed ? "passed_initial" : "not_needed",
+            repairStrategy: "none",
+          };
+        } else {
+          const autoInspection = await inspectVisualBuffer({
+            buffer: finalBuffer,
+            mimeType: initialMimeType,
+            mediaType: "image",
+            prompt,
+            modelName: "gemini-3.8-flash",
+          });
+          qaResult = {
+            inspection: autoInspection,
+            qaStatus: autoInspection.inspectionStatus,
+            approved: autoInspection.passed,
+            repairAttempts: 0,
+            recheckOutcome: autoInspection.passed ? "passed_initial" : "not_needed",
+            repairStrategy: "none",
+          };
+        }
+      } catch (inspErr) {
+        console.warn("Automatic image inspection failed:", inspErr.message);
+      }
     }
 
     if (!fs.existsSync("uploads")) fs.mkdirSync("uploads", { recursive: true });
@@ -457,7 +504,7 @@ Edit the attached image to resolve all listed issues while preserving the intend
     const resolvedVersion = generatedProject?.commit?.version || null;
 
     let report = null;
-    if (deepAnalysis) {
+    if (qaResult) {
       await GenerationJob.create({
         project: projectId || generatedProject?.project?._id || null,
         user: req.user?.id || null,
@@ -465,7 +512,7 @@ Edit the attached image to resolve all listed issues while preserving the intend
         model: modelName || "gemini-3.1-flash-image-preview",
         status: "completed",
         progress: 100,
-        input: { prompt, aspectRatio, style, deepAnalysis: true },
+        input: { prompt, aspectRatio, style, deepAnalysis },
         output: {
           imageUrl,
           qaStatus: qaResult.qaStatus,
@@ -516,7 +563,7 @@ Edit the attached image to resolve all listed issues while preserving the intend
       aspectRatio,
       modelName,
       deepAnalysis,
-      ...(deepAnalysis
+      ...(qaResult
         ? {
             qaStatus: qaResult.qaStatus,
             qaApproved: qaResult.approved,

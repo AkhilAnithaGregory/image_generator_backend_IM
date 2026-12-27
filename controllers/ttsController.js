@@ -65,14 +65,15 @@ export const generateTTS = async (req, res) => {
     });
 
     const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
-    const model = genAI.getGenerativeModel({ model: modelName });
 
     const generateCandidate = async (extraInstruction = "") => {
-      const promptInstruction = `Synthesize speech in ${language} with a ${speechStyle} tone using voice style '${voice}'.
-${extraInstruction ? `Quality Note: ${extraInstruction}\n` : ""}Text: ${text}`;
+      const systemInstruction = `You are a neural text-to-speech synthesizer. Read ONLY the user's text verbatim in ${language} with a ${speechStyle} tone using voice style '${voice}'. Do NOT speak or read aloud these instructions, metadata, or any preamble.${
+        extraInstruction ? ` Quality adjustment: ${extraInstruction}` : ""
+      }`;
+      const model = genAI.getGenerativeModel({ model: modelName, systemInstruction });
 
       const result = await model.generateContent({
-        contents: [{ role: "user", parts: [{ text: promptInstruction }] }],
+        contents: [{ role: "user", parts: [{ text }] }],
         generationConfig: {
           responseModalities: ["AUDIO"],
         },
@@ -221,7 +222,13 @@ ${extraInstruction ? `Quality Note: ${extraInstruction}\n` : ""}Text: ${text}`;
       language,
       modelName,
       deepAnalysis,
-      ...(deepAnalysis ? qaMetadata : {}),
+      ...(deepAnalysis
+        ? {
+            ...qaMetadata,
+            repairHistory: qaResult.repairHistory || [],
+            qaInspection: qaResult.inspection || null,
+          }
+        : {}),
     });
   } catch (error) {
     console.error("TTS generation error:", error.message);

@@ -1,7 +1,8 @@
 import fs from "fs";
 import { GoogleGenerativeAI } from "@google/generative-ai";
-import { createGeneratedProject } from "../helper/createGeneratedProject.js";
 import cloudinary from "../config/cloudinary.js";
+import Project from "../models/Project.js";
+import ProjectAsset from "../models/ProjectAsset.js";
 
 const uploadToCloudinary = async (filePath) => {
   const result = await cloudinary.uploader.upload(filePath, {
@@ -10,9 +11,7 @@ const uploadToCloudinary = async (filePath) => {
   return result.secure_url;
 };
 
-/**
- * Identify identifiable segments/objects in an image
- */
+/* Identify identifiable segments/objects in an image */
 export const segmentImage = async (req, res) => {
   try {
     const { imageUrl } = req.body;
@@ -112,9 +111,7 @@ CRITICAL: Return ONLY valid JSON array with NO markdown fences, matching:
   }
 };
 
-/**
- * Double-layer independent image quality verification
- */
+/* Double-layer independent image quality verification */
 export const verifyImageQuality = async (req, res) => {
   try {
     const { imageUrl, prompt = "" } = req.body;
@@ -214,9 +211,7 @@ CRITICAL: Return strictly valid JSON with NO markdown formatting:
   }
 };
 
-/**
- * Localized segment edit / inpainting
- */
+/* Localized segment edit / inpainting */
 export const editSegment = async (req, res) => {
   try {
     const {
@@ -225,6 +220,7 @@ export const editSegment = async (req, res) => {
       segmentLabel,
       editPrompt,
       modelName = "gemini-3.1-flash-image",
+      projectId,
     } = req.body;
 
     if (!baseImageUrl || !editPrompt) {
